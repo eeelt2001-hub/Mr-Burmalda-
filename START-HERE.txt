@@ -1,0 +1,14 @@
+Мистер Бурмалда — обновлённая версия
+
+1. Распакуй архив в папку проекта.
+2. Скопируй .env.example и назови копию .env.
+3. Вставь в .env DISCORD_TOKEN и OPENAI_API_KEY. Ключ OpenAI создаётся на https://platform.openai.com/api-keys. API оплачивается отдельно от подписки ChatGPT.
+4. Оставь модель и reasoning effort: OPENAI_MODEL=gpt-6-luna и OPENAI_REASONING_EFFORT=low.
+5. В Discord Developer Portal → Bot → Privileged Gateway Intents включи Message Content, Server Members и Presence Intents.
+6. В правах роли бота разреши View Channels, Read Message History, Send Messages и Add Reactions в нужных каналах. Не выдавай Administrator.
+7. Открой PowerShell в папке проекта и запусти:
+   cargo run --release
+
+Отдельный ключ Tavily не нужен: для свежих сведений бот использует веб-поиск OpenAI. Бот может иногда ставить реакцию на подходящее сообщение; частота ограничена настройкой REACTION_COOLDOWN_SECONDS. Отключить можно через REACTIONS_ENABLED=false.
+
+При первом запуске база SQLite создастся автоматически. Если старая база осталась, настройки, личные заметки и одобренные шутки сохранятся. Если базу удалить, эти данные восстановить нельзя.
