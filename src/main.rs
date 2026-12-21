@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reaction_cooldown_seconds: env::var("REACTION_COOLDOWN_SECONDS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(45)
+            .unwrap_or(180)
             .clamp(10, 3600),
     };
     let db_url =
@@ -121,6 +121,8 @@ async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS memories (guild_id TEXT NOT NULL, user_id TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(guild_id,user_id))")
         .execute(db).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS conversation_context (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, user_id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL)")
+        .execute(db).await?;
     Ok(())
 }
 
@@ -129,15 +131,20 @@ impl BotState {
         &self,
         system: &str,
         input: &str,
+        image_urls: &[String],
         allow_web_search: bool,
         effort: &str,
         max_output_tokens: u32,
     ) -> Result<String, String> {
+        let mut user_content = vec![json!({"type":"input_text","text":input})];
+        for image_url in image_urls.iter().take(2) {
+            user_content.push(json!({"type":"input_image","image_url":image_url,"detail":"low"}));
+        }
         let mut body = json!({
             "model": self.config.model,
             "input": [
                 { "role": "system", "content": [{ "type": "input_text", "text": system }] },
-                { "role": "user", "content": [{ "type": "input_text", "text": input }] }
+                { "role": "user", "content": user_content }
             ],
             "reasoning": { "effort": effort },
             "max_output_tokens": max_output_tokens,
@@ -243,7 +250,10 @@ impl BotState {
             context.join("\n"),
             msg.content.chars().take(400).collect::<String>()
         );
-        let choice = match self.request_model(system, &input, false, "none", 16).await {
+        let choice = match self
+            .request_model(system, &input, &[], false, "none", 16)
+            .await
+        {
             Ok(value) => value.trim().trim_matches('`').to_string(),
             Err(error) => {
                 tracing::debug!("Reaction decision skipped: {error}");
@@ -289,7 +299,7 @@ impl BotState {
                 let last_id = page.last().map(|member| member.user.id);
                 let is_last_page = page.len() < 1000;
                 members.extend(page);
-                if is_last_page || members.len() >= 10_000 {
+                if is_last_page || members.len() >= 1_000 {
                     break;
                 }
                 after = last_id;
@@ -438,7 +448,7 @@ impl BotState {
                     ));
                 }
             }
-            if lines.len() < 40 {
+            if lines.len() < 15 {
                 lines.push(line);
             }
         }
@@ -490,11 +500,13 @@ impl BotState {
     async fn answer(
         &self,
         guild: GuildId,
+        channel_id: u64,
         user: u64,
         display_name: &str,
         channel_history: &[String],
         member_context: Option<&str>,
         question: &str,
+        image_urls: &[String],
     ) -> Result<String, String> {
         self.seed_guild(guild).await.map_err(|e| e.to_string())?;
         let gid = guild.get().to_string();
@@ -547,6 +559,47 @@ impl BotState {
                 system.push('\n');
             }
         }
+        let cross_channel: Vec<(String, String)> = sqlx::query_as(
+            "SELECT question,answer FROM conversation_context WHERE guild_id=? AND user_id=? AND channel_id<>? ORDER BY id DESC LIMIT 2",
+        )
+        .bind(&gid)
+        .bind(user.to_string())
+        .bind(channel_id.to_string())
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if !cross_channel.is_empty() {
+            system.push_str("\nКороткий контекст недавних разговоров этого же участника в других каналах (используй только если относится к вопросу):\n");
+            for (past_question, past_answer) in cross_channel {
+                system.push_str("Участник: ");
+                system.push_str(&past_question.chars().take(180).collect::<String>());
+                system.push_str("\nБот: ");
+                system.push_str(&past_answer.chars().take(220).collect::<String>());
+                system.push('\n');
+            }
+        }
+        let context_text = std::iter::once(question)
+            .chain(channel_history.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let discord_knowledge = if is_discord_knowledge_query(&context_text) {
+            read_knowledge_file("knowledge/discord.md")
+        } else {
+            None
+        };
+        let minecraft_knowledge = if is_minecraft_knowledge_query(&context_text) {
+            read_knowledge_file("knowledge/minecraft.md")
+        } else {
+            None
+        };
+        if let Some(knowledge) = discord_knowledge {
+            system.push_str("\n\nЗнания владельца о Discord-сервере (источник фактов; если нужного ответа здесь нет, скажи об этом):\n");
+            system.push_str(&knowledge);
+        }
+        if let Some(knowledge) = minecraft_knowledge {
+            system.push_str("\n\nЗнания владельца о Minecraft-сервере (источник фактов; если нужного ответа здесь нет, скажи об этом):\n");
+            system.push_str(&knowledge);
+        }
         if let Some(context) = member_context {
             system.push_str(
                 "\nСведения Discord об участниках по текущему вопросу (это может быть выборка):\n",
@@ -572,13 +625,111 @@ impl BotState {
             .request_model(
                 &system,
                 &input,
+                image_urls,
                 search_enabled,
                 &self.config.reasoning_effort,
-                600,
+                400,
             )
             .await?;
-        Ok(answer.chars().take(1850).collect())
+        let answer: String = answer.chars().take(900).collect();
+        sqlx::query("INSERT INTO conversation_context(guild_id,channel_id,user_id,question,answer) VALUES(?,?,?,?,?)")
+            .bind(&gid).bind(channel_id.to_string()).bind(user.to_string())
+            .bind(question.chars().take(300).collect::<String>()).bind(&answer)
+            .execute(&self.db).await.map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM conversation_context WHERE guild_id=? AND user_id=? AND id NOT IN (SELECT id FROM conversation_context WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 8)")
+            .bind(&gid).bind(user.to_string()).bind(&gid).bind(user.to_string())
+            .execute(&self.db).await.map_err(|e| e.to_string())?;
+        Ok(answer)
     }
+}
+
+fn read_knowledge_file(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => Some(text.chars().take(8000).collect()),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!("Could not read knowledge file '{}': {error}", path);
+            None
+        }
+    }
+}
+
+fn is_minecraft_knowledge_query(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "minecraft",
+        "майнкрафт",
+        "майн",
+        "minecraft-сервер",
+        "майн-сервер",
+        "майнкрафт-сервер",
+        "выживание",
+        "вайп",
+        "вайпа",
+        "грифер",
+        "грифинг",
+        "плагин",
+        "плагины",
+        "мод",
+        "моды",
+        "модпак",
+        "лаунчер",
+        "белый список",
+        "вайтлист",
+        "приват",
+        "приваты",
+        "спавн",
+        "шахта",
+        "ресурсы",
+        "крафт",
+        "ip сервера",
+        "айпи сервера",
+        "адрес сервера",
+        "версия сервера",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn is_discord_knowledge_query(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "discord",
+        "дискорд",
+        "наш сервер",
+        "на сервере",
+        "правила",
+        "правило",
+        "канал",
+        "каналы",
+        "роль",
+        "роли",
+        "модератор",
+        "администратор",
+        "админ",
+        "ивент",
+        "мероприятие",
+        "эмодзи",
+        "как попасть",
+        "где найти",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn asks_about_profile(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "профиль",
+        "аватар",
+        "аватарка",
+        "кто это",
+        "что на картинке",
+        "что изображено",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 fn should_search_web(query: &str) -> bool {
@@ -773,9 +924,14 @@ impl EventHandler for Handler {
             }
             q
         };
-        if question.is_empty() {
+        if question.is_empty() && msg.attachments.is_empty() {
             return;
         }
+        let question = if question.is_empty() {
+            "Опиши прикреплённое изображение."
+        } else {
+            question
+        };
         let display_name = msg
             .member
             .as_ref()
@@ -785,7 +941,7 @@ impl EventHandler for Handler {
         let mut channel_history = Vec::new();
         if let Ok(mut history) = msg
             .channel_id
-            .messages(&ctx.http, GetMessages::new().limit(15))
+            .messages(&ctx.http, GetMessages::new().limit(6))
             .await
         {
             history.reverse();
@@ -802,31 +958,52 @@ impl EventHandler for Handler {
                     format!(
                         "{}: {}",
                         name,
-                        item.content.chars().take(500).collect::<String>()
+                        item.content.chars().take(220).collect::<String>()
                     )
                 })
                 .collect();
         }
-        let mentioned_member_ids = msg
+        let mut mentioned_member_ids = msg
             .mentions
             .iter()
             .filter(|member| member.id != bot_id)
             .take(10)
             .map(|member| member.id)
             .collect::<Vec<_>>();
+        if asks_about_profile(question) && !mentioned_member_ids.contains(&msg.author.id) {
+            mentioned_member_ids.push(msg.author.id);
+        }
         let member_context = self
             .state
             .member_context(&ctx, guild, question, &mentioned_member_ids)
             .await;
+        let mut image_urls = msg
+            .attachments
+            .iter()
+            .filter(|attachment| {
+                attachment.size <= 4_000_000
+                    && attachment
+                        .content_type
+                        .as_deref()
+                        .is_some_and(|kind| kind.starts_with("image/"))
+            })
+            .take(1)
+            .map(|attachment| attachment.url.clone())
+            .collect::<Vec<_>>();
+        if image_urls.is_empty() && asks_about_profile(question) {
+            image_urls.push(msg.author.face());
+        }
         let response = match self
             .state
             .answer(
                 guild,
+                msg.channel_id.get(),
                 msg.author.id.get(),
                 &display_name,
                 &channel_history,
                 member_context.as_deref(),
                 question,
+                &image_urls,
             )
             .await
         {
@@ -903,127 +1080,18 @@ impl Handler {
                 permissions.contains(Permissions::ADMINISTRATOR)
                     || permissions.contains(Permissions::MANAGE_GUILD)
             });
-        if matches!(
-            name,
-            "persona-set"
-                | "persona-add"
-                | "persona-delete"
-                | "joke-approve"
-                | "joke-delete"
-                | "joke-pending"
-        ) && !admin
-        {
+        if matches!(name, "joke-approve" | "joke-delete" | "joke-pending") && !admin {
             return Err("Эта команда доступна только администраторам сервера.".into());
         }
         let gid = guild.get().to_string();
         match name {
             "settings" => {
-                let active = self.state.setting(guild).await.map_err(|e| e.to_string())?;
-                let personas: Vec<String> = sqlx::query_scalar(
-                    "SELECT name FROM personas WHERE guild_id=? ORDER BY builtin DESC,name",
-                )
-                .bind(&gid)
-                .fetch_all(&self.state.db)
-                .await
-                .map_err(|e| e.to_string())?;
                 let jokes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jokes WHERE guild_id=?")
                     .bind(&gid)
                     .fetch_one(&self.state.db)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(format!("**Настройки {}**\nАктивный характер: **{}**\nВызов: упоминание, имя в начале сообщения или ответ на сообщение бота\nМодель: `{}` (effort: {})\nРеакции на сообщения: {} (не чаще раза в {} секунд на сервере)\nХарактеры: {}\nОдобренных шуток: {}\nОтветы: в доступных текстовых каналах; данные участников запрашиваются по смыслу вопроса.", self.state.config.bot_name, active, self.state.config.model, self.state.config.reasoning_effort, if self.state.config.reactions_enabled { "включены" } else { "выключены" }, self.state.config.reaction_cooldown_seconds, personas.join(", "), jokes))
-            }
-            "persona-list" => {
-                let rows: Vec<(String, i64)> = sqlx::query_as(
-                    "SELECT name,builtin FROM personas WHERE guild_id=? ORDER BY builtin DESC,name",
-                )
-                .bind(&gid)
-                .fetch_all(&self.state.db)
-                .await
-                .map_err(|e| e.to_string())?;
-                Ok(rows
-                    .into_iter()
-                    .map(|(n, b)| {
-                        format!(
-                            "{}{}",
-                            n,
-                            if b == 1 {
-                                " (встроенный)"
-                            } else {
-                                ""
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"))
-            }
-            "persona-set" => {
-                let selected = arg("name").ok_or("Укажи имя характера.")?;
-                let exists: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM personas WHERE guild_id=? AND name=?")
-                        .bind(&gid)
-                        .bind(&selected)
-                        .fetch_one(&self.state.db)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                if exists == 0 {
-                    return Err(
-                        "Такого характера нет. Посмотри список командой /persona-list.".into(),
-                    );
-                }
-                sqlx::query("UPDATE settings SET active_persona=? WHERE guild_id=?")
-                    .bind(&selected)
-                    .bind(&gid)
-                    .execute(&self.state.db)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(format!(
-                    "Для всего сервера включён характер **{}**.",
-                    selected
-                ))
-            }
-            "persona-add" => {
-                let n = arg("name").ok_or("Укажи имя.")?;
-                let p = arg("description").ok_or("Укажи описание поведения.")?;
-                if n.len() > 40 || p.len() > 700 {
-                    return Err("Имя должно быть до 40 символов, описание — до 700.".into());
-                }
-                sqlx::query("INSERT INTO personas(guild_id,name,prompt,builtin) VALUES(?,?,?,0)")
-                    .bind(&gid)
-                    .bind(n.trim())
-                    .bind(p.trim())
-                    .execute(&self.state.db)
-                    .await
-                    .map_err(|_| "Такой характер уже есть или имя недопустимо.".to_string())?;
-                Ok(format!(
-                    "Характер **{}** добавлен. Его можно включить через /persona-set.",
-                    n
-                ))
-            }
-            "persona-delete" => {
-                let n = arg("name").ok_or("Укажи имя характера.")?;
-                let deleted =
-                    sqlx::query("DELETE FROM personas WHERE guild_id=? AND name=? AND builtin=0")
-                        .bind(&gid)
-                        .bind(&n)
-                        .execute(&self.state.db)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .rows_affected();
-                if deleted == 0 {
-                    return Err(
-                        "Не найден пользовательский характер. Встроенные удалить нельзя.".into(),
-                    );
-                }
-                let active = self.state.setting(guild).await.map_err(|e| e.to_string())?;
-                if active.eq_ignore_ascii_case(&n) {
-                    sqlx::query("UPDATE settings SET active_persona='friendly' WHERE guild_id=?")
-                        .bind(&gid)
-                        .execute(&self.state.db)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(format!("Пользовательский характер **{}** удалён.", n))
+                Ok(format!("**Настройки {}**\nВызов: упоминание, имя в начале сообщения или ответ на сообщение бота\nМодель: `{}` (effort: {})\nРеакции на сообщения: {} (не чаще раза в {} секунд на сервере)\nОдобренных шуток: {}\nОтветы: в доступных текстовых каналах; сведения об участниках и изображения рассматриваются только по смыслу обращения.", self.state.config.bot_name, self.state.config.model, self.state.config.reasoning_effort, if self.state.config.reactions_enabled { "включены" } else { "выключены" }, self.state.config.reaction_cooldown_seconds, jokes))
             }
             "joke-suggest" => {
                 let text = arg("text").ok_or("Напиши шутку для предложения.")?;
@@ -1159,17 +1227,6 @@ fn slash_commands() -> Vec<CreateCommand> {
     };
     vec![
         CreateCommand::new("settings").description("Показать текущие настройки Мистера Бурмалды"),
-        CreateCommand::new("persona-list").description("Показать доступные характеры"),
-        CreateCommand::new("persona-set")
-            .description("Установить общий характер (администратор)")
-            .add_option(string("name", "Имя характера", true)),
-        CreateCommand::new("persona-add")
-            .description("Добавить общий характер (администратор)")
-            .add_option(string("name", "Короткое имя", true))
-            .add_option(string("description", "Описание поведения для ИИ", true)),
-        CreateCommand::new("persona-delete")
-            .description("Удалить пользовательский характер (администратор)")
-            .add_option(string("name", "Имя характера", true)),
         CreateCommand::new("joke-suggest")
             .description("Предложить местную шутку для памяти бота")
             .add_option(string("text", "Короткая шутка или локальный прикол", true)),
